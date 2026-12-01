@@ -20,6 +20,7 @@ import re
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, Iterator
@@ -117,7 +118,7 @@ def _load_cache() -> dict[str, dict]:
     if _cache is None:
         _cache = {}
         if _CACHE_FILE.exists():
-            for line in _CACHE_FILE.read_text().splitlines():
+            for line in _CACHE_FILE.read_text(encoding="utf-8").splitlines():
                 try:
                     row = json.loads(line)
                     _cache[row["key"]] = row
@@ -135,6 +136,11 @@ def _cache_key(model: str, system: str, prompt: str, max_tokens: int) -> str:
 THINKING_FLOOR = int(os.getenv("LLM_MIN_MAX_TOKENS", "2048"))
 
 
+def _anthropic_economy(model: str) -> bool:
+    """Opt-in Haiku 5.5 profile; other providers/models keep their normal settings."""
+    return os.getenv("LLM_ECONOMY", "") == "1" and model.startswith("claude-haiku-5-5")
+
+
 def _anthropic(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
     base = os.getenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/")
     # No temperature/top_p: Claude 5.x models reject non-default sampling parameters (HTTP 400),
@@ -144,6 +150,8 @@ def _anthropic(model: str, system: str, prompt: str, max_tokens: int) -> tuple[s
     # the cache key keeps the caller's value, so cached answers stay valid.
     body = {"model": model, "max_tokens": max(max_tokens, THINKING_FLOOR),
             "system": system, "messages": [{"role": "user", "content": prompt}]}
+    if _anthropic_economy(model):
+        body.update(max_tokens=max_tokens, thinking={"type": "disabled"}, output_config={"effort": "low"})
     req = urllib.request.Request(
         base + "/v1/messages", data=json.dumps(body).encode(), method="POST",
         headers={"x-api-key": os.environ["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01",
@@ -231,7 +239,8 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
     """Single-turn completion. `tier` is 'strong' or 'fast' (see .env)."""
     provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).lower()
     model = config.MODEL_STRONG if tier == "strong" else config.MODEL_FAST
-    key = _cache_key(f"{provider}:{model}", system, prompt, max_tokens)
+    profile = ":economy" if provider == "anthropic" and _anthropic_economy(model) else ""
+    key = _cache_key(f"{provider}:{model}{profile}", system, prompt, max_tokens)
     cache = _load_cache()
     use_cache = use_cache and os.getenv("LLM_NO_CACHE", "") != "1"
     u = usage()
@@ -246,6 +255,8 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         u.seconds += row.get("sec", 0.0)   # replay the original latency so cached runs stay comparable
         return row["text"]
 
+    if provider != "stub" and os.getenv("LLM_CACHE_ONLY", "") == "1":
+        raise RuntimeError("Response not cached; LLM_CACHE_ONLY prevents a paid request")
     fn = _PROVIDERS[provider]
     t0 = time.time()
     for attempt in range(4):
@@ -253,7 +264,10 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
             text, tin, tout = fn(model, system, prompt, max_tokens)
             break
         except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+            permanent_http_error = (isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500
+                                    and exc.code not in (408, 409, 429))
+            blocked_socket = isinstance(exc, urllib.error.URLError) and getattr(exc.reason, "winerror", None) == 10013
+            if attempt == 3 or provider == "stub" or permanent_http_error or blocked_socket:
                 raise
             wait = 2 ** attempt * 3
             print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
@@ -269,7 +283,7 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2)}
         with _lock:
             cache[key] = row
-            with _CACHE_FILE.open("a") as f:
+            with _CACHE_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return text
 
